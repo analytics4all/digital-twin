@@ -1,86 +1,182 @@
-name: Deploy to AWS
+name: Validate and deploy to AWS
 
 on:
   workflow_dispatch:
     inputs:
       environment:
-        description: 'Environment to deploy'
+        description: Environment to deploy
         required: true
-        default: 'dev'
+        default: dev
         type: choice
-        options:
-          - dev
-          - test
-          - prod
+        options: [dev, test, prod]
       destroy_first:
-        description: 'Destroy existing resources first?'
-        required: false
+        description: Destroy existing resources first?
+        required: true
         default: 'false'
         type: choice
-        options:
-          - 'false'
-          - 'true'
-  push:
-    branches:
-      - main
-    paths:
-      - 'backend/**'
-      - 'frontend/**'
-      - 'terraform/**'
-      - 'scripts/**'
-      - '.github/workflows/**'
+        options: ['false', 'true']
+      authorize_live_evaluation:
+        description: Authorize paid Bedrock evaluation (450 logical chat calls; SDK retries may add requests)
+        required: true
+        default: false
+        type: boolean
 
 permissions:
-  id-token: write   # Required for OIDC
   contents: read
+concurrency:
+  group: digital-twin-deployment-${{ inputs.environment }}
+  cancel-in-progress: false
 
 jobs:
-  deploy:
+  preflight:
     runs-on: ubuntu-latest
-    environment: ${{ github.event.inputs.environment || 'dev' }}
-    
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Require reviewed main and explicit live-inference authorization
+        env:
+          LIVE_AUTHORIZED: ${{ inputs.authorize_live_evaluation }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$LIVE_AUTHORIZED" = true
 
+  evaluate:
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: ${{ format('evaluation-{0}', inputs.environment) }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      approved: ${{ steps.gate.outputs.approved }}
+      region: ${{ steps.config.outputs.region }}
+    env:
+      BASELINE_SHA: ${{ vars.EVAL_APPROVED_BASELINE_SHA }}
+      EVAL_REGION: ${{ vars.EVAL_AWS_REGION }}
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - name: Require protected, immutable evaluation configuration
+        id: config
+        run: |
+          set -euo pipefail
+          [[ "$BASELINE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$BASELINE_SHA" != "$GITHUB_SHA"
+          [[ "$EVAL_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]]
+          printf 'region=%s\n' "$EVAL_REGION" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ vars.EVAL_APPROVED_BASELINE_SHA }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install isolated application environments
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C baseline rev-parse HEAD)" = "$BASELINE_SHA"
+          for side in baseline candidate; do
+            python -m venv "$side/.eval-venv"
+            "$side/.eval-venv/bin/python" -m pip install -r "$side/backend/requirements.txt" httpx 'llm-eval-toolkit[statistics] @ git+https://github.com/analytics4all/llm-eval-toolkit.git@e6e9ae1197f4f6e2ac3467371bc52b9e5032eb1d'
+          done
+          mkdir evidence
+      - name: Configure evaluation-only AWS role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.EVAL_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.EVAL_AWS_REGION }}
+          role-session-name: digital-twin-evaluation
+          role-duration-seconds: 7200
+      - name: Evaluate actual baseline and candidate application routes
+        env:
+          EVAL_ALLOW_BEDROCK: '1'
+        run: |
+          set -euo pipefail
+          # Same suite, isolated memory and application-specific deployment model.
+          for side in baseline candidate; do
+            "$side/.eval-venv/bin/python" candidate/evaluation/runner.py --app-root "$side" --region "$EVAL_REGION" --output "evidence/$side.json" --live
+          done
+      - name: Require approval for this exact deployment
+        id: gate
+        run: |
+          set -euo pipefail
+          candidate/.eval-venv/bin/python candidate/evaluation/gate.py \
+            --baseline evidence/baseline.json --candidate evidence/candidate.json \
+            --baseline-root baseline --candidate-root candidate \
+            --baseline-sha "$BASELINE_SHA" --candidate-sha "$GITHUB_SHA" \
+            --region "$EVAL_REGION" --output evidence/decision.json
+          candidate/.eval-venv/bin/python -c 'import json; r=json.load(open("evidence/decision.json")); assert r["approved"] is True and r["decision"] == "approved"'
+          printf 'approved=true\n' >> "$GITHUB_OUTPUT"
+      - name: Archive redacted validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: digital-twin-evidence-${{ github.sha }}
+          path: evidence/*.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  deploy:
+    needs: evaluate
+    if: needs.evaluate.result == 'success' && needs.evaluate.outputs.approved == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Require evaluated region
+        env:
+          EVALUATED_REGION: ${{ needs.evaluate.outputs.region }}
+          DEPLOY_REGION: ${{ secrets.DEFAULT_AWS_REGION }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_REGION"
+          test "$EVALUATED_REGION" = "$DEPLOY_REGION"
+      - name: Checkout evaluated candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ secrets.DEFAULT_AWS_REGION }}
-
       - name: Set up Terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.9.0
-
-      - name: Run Deployment Script
+      - name: Run deployment script
+        env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          DEFAULT_AWS_REGION: ${{ secrets.DEFAULT_AWS_REGION }}
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+          DESTROY_FIRST: ${{ inputs.destroy_first }}
         run: |
-          # Set environment variables for the script
-          export AWS_ACCOUNT_ID=${{ secrets.AWS_ACCOUNT_ID }}
-          export DEFAULT_AWS_REGION=${{ secrets.DEFAULT_AWS_REGION }}
-          
-          # Make script executable and run it
+          set -euo pipefail
           chmod +x scripts/deploy.sh
-          ./scripts/deploy.sh ${{ github.event.inputs.environment || 'dev' }} ${{ github.event.inputs.destroy_first || 'false' }}
-
+          ./scripts/deploy.sh "$TARGET_ENVIRONMENT" "$DESTROY_FIRST"
       - name: Output deployment URLs
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
         run: |
           cd terraform
-          echo "### Deployment Complete! 🚀" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Frontend URL:** $(terraform output -raw cloudfront_url)" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**API URL:** $(terraform output -raw api_gateway_url)" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Environment:** ${{ github.event.inputs.environment || 'dev' }}" >> $GITHUB_STEP_SUMMARY
+          echo "### Deployment Complete" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Frontend URL:** $(terraform output -raw cloudfront_url)" >> "$GITHUB_STEP_SUMMARY"
+          echo "**API URL:** $(terraform output -raw api_gateway_url)" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Environment:** $TARGET_ENVIRONMENT" >> "$GITHUB_STEP_SUMMARY"
