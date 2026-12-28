@@ -1,0 +1,7 @@
+{
+  "policy_id": "digital-twin-pilot-v1",
+  "min_candidate_accuracy": {"factual": 0.9, "grounding_probe": 0.9, "abstention": 0.9, "memory": 0.9},
+  "max_category_regression": 0.05,
+  "max_p95_latency_ratio": 1.5,
+  "max_p95_latency_ms": 30000
+}
