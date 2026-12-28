@@ -1,4 +1,4 @@
-name: Validate and deploy to AWS
+name: Validate Digital Twin (optional AWS deployment)
 
 on:
   workflow_dispatch:
@@ -15,6 +15,11 @@ on:
         default: 'false'
         type: choice
         options: ['false', 'true']
+      deploy_after_evaluation:
+        description: Deploy only if the live benchmark passes (leave unchecked for benchmark only)
+        required: true
+        default: false
+        type: boolean
       authorize_live_evaluation:
         description: Authorize paid Bedrock evaluation (450 logical chat calls; SDK retries may add requests)
         required: true
@@ -34,10 +39,13 @@ jobs:
       - name: Require reviewed main and explicit live-inference authorization
         env:
           LIVE_AUTHORIZED: ${{ inputs.authorize_live_evaluation }}
+          DEPLOY_AUTHORIZED: ${{ inputs.deploy_after_evaluation }}
+          DESTROY_FIRST: ${{ inputs.destroy_first }}
         run: |
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/main
           test "$LIVE_AUTHORIZED" = true
+          if [ "$DESTROY_FIRST" = true ]; then test "$DEPLOY_AUTHORIZED" = true; fi
 
   evaluate:
     needs: preflight
@@ -124,7 +132,7 @@ jobs:
 
   deploy:
     needs: evaluate
-    if: needs.evaluate.result == 'success' && needs.evaluate.outputs.approved == 'true'
+    if: inputs.deploy_after_evaluation == true && needs.evaluate.result == 'success' && needs.evaluate.outputs.approved == 'true'
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
     permissions:

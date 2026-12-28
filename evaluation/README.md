@@ -83,8 +83,9 @@ cryptographic attestation.
 
 No AWS evaluation or deployment is triggered by a PR. The proposed workflow
 changes deployment from automatic push-to-main to explicit **workflow_dispatch**,
-with an unchecked live-inference authorization input. This avoids silently
-charging for evaluation. Once approved and merged, the workflow will fail closed
+with an unchecked live-inference authorization input and a separate unchecked
+`deploy_after_evaluation` input. This avoids silently charging for evaluation
+or deploying after a benchmark-only run. Once approved and merged, the workflow will fail closed
 until the following are configured.
 
 1. For each deployment target create a protected GitHub environment:
@@ -109,7 +110,9 @@ until the following are configured.
    succeeds and outputs approval. Review the existing Terraform/deploy script
    and its environment-specific settings separately.
 5. Dispatch from reviewed main, select your target and explicitly authorize
-   live evaluation. The 200 cases contain 225 logical model requests per side,
+   live evaluation. For the first benchmark, leave `deploy_after_evaluation`
+   unchecked and `destroy_first` false. Even if all criteria pass, the deploy
+   job is skipped. The 200 cases contain 225 logical model requests per side,
    450 across both sides; SDK retries can add requests. Actual input/output
    tokens, latency and cost are model- and profile-dependent. The role and
    release workflow should be configured by the repository/AWS owner.
@@ -123,3 +126,59 @@ external trust requirement, not established by this PR. Dependencies in the
 original app deployment requirements are not locked and evaluation runs the
 source app, not a built Lambda artifact; artifact-level reproducibility and
 post-deployment isolation testing remain follow-up hardening steps.
+
+## First live benchmark: development only
+
+For the initial pilot, use the pre-integration main commit
+`4454a64edc0c56ef7a6e284109d5b941b37bba22` as the proposed baseline only after
+the owner verifies it is the intended approved application version. The pilot
+PR changes the evaluation code and workflow, not the application backend or
+model. The first run therefore measures repeatability of the same application
+implementation across two commit IDs, not the benefit of a model upgrade.
+
+In GitHub Settings → Environments, create and protect `evaluation-dev` before
+creating the AWS role. Require review and restrict deployments to main. Choose
+the actual Bedrock region (the application defaults to us-east-1; verify your
+intended region). Add the environment variables:
+
+- `EVAL_APPROVED_BASELINE_SHA`: the approved full baseline SHA above.
+- `EVAL_AWS_REGION`: the verified Bedrock region.
+
+The optional `evaluation/prepare_role.py` script is an AWS CLI provisioning
+helper. It prints an exact trust and permission plan with no AWS calls unless
+`--apply` is specified. Run its plan first, from your authorized local terminal
+or CloudShell after checking out the reviewed evaluation branch. Substitute the
+intended AWS account and region; do not share AWS access keys.
+
+```bash
+python evaluation/prepare_role.py --account YOUR_12_DIGIT_ACCOUNT_ID \
+  --region YOUR_VERIFIED_REGION --environment dev
+# After reviewing the plan and configuring the GitHub environment:
+python evaluation/prepare_role.py --account YOUR_12_DIGIT_ACCOUNT_ID \
+  --region YOUR_VERIFIED_REGION --environment dev \
+  --confirm-protected-environment --apply
+```
+
+The script requires an existing IAM GitHub OIDC identity provider, verifies
+the active AWS account, and creates a NEW dedicated role with a two-hour
+maximum session. It does not modify existing roles. The exact OIDC trust
+subject is `repo:analytics4all/digital-twin:environment:evaluation-dev`; the
+permission is only `bedrock:InvokeModel` on the direct Nova Micro foundation
+model in the selected region. If you have opted into GitHub immutable OIDC
+subject claims, independently review the subject and update the plan to use
+the actual exact claim; do not widen the trust to a wildcard. This helper
+intentionally does not support cross-region inference profiles or additional
+models; review additional resource permissions before a model upgrade.
+
+Add the verified role ARN as the environment secret `EVAL_AWS_ROLE_ARN`.
+After reviewing and merging the pilot PR, open Actions → Validate Digital Twin
+(optional AWS deployment) → Run workflow. Select main and dev; check
+`authorize_live_evaluation`, leave `deploy_after_evaluation` unchecked and
+`destroy_first` false. Review and approve the protected evaluation job.
+The run makes up to 450 logical requests across the two revision runs, with
+potential SDK retries and service charges, and uploads the redacted result.
+It does not touch deployment resources when benchmark-only is selected.
+
+AWS and GitHub reference documentation:
+- https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html
+- https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws
